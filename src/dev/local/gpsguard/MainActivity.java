@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -200,10 +201,14 @@ public class MainActivity extends Activity {
 
     /** Returns true when everything needed is already granted; otherwise asks for the next missing piece. */
     private boolean ensurePermissions() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                        && !GuardService.prefs(this).getBoolean("asked_notif", false)) {
+            GuardService.prefs(this).edit().putBoolean("asked_notif", true).apply();
             requestPermissions(new String[]{
                     Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.POST_NOTIFICATIONS}, 1);
             return false;
         }
         if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
@@ -212,6 +217,14 @@ public class MainActivity extends Activity {
                     Uri.fromParts("package", getPackageName(), null)));
             status.setText("Відкрийте Дозволи → Місцезнаходження → «Дозволити завжди», потім поверніться.");
             return false;
+        }
+        // Exempt from battery optimization so Android never stops the guard (asked once).
+        PowerManager pm = getSystemService(PowerManager.class);
+        if (!pm.isIgnoringBatteryOptimizations(getPackageName())
+                && !GuardService.prefs(this).getBoolean("asked_battery", false)) {
+            GuardService.prefs(this).edit().putBoolean("asked_battery", true).apply();
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.fromParts("package", getPackageName(), null)));
         }
         return true;
     }

@@ -3,6 +3,7 @@ package dev.local.gpsguard;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -26,9 +27,9 @@ import java.util.Locale;
  * compares them with the Wi-Fi/cell "network" position, and when GPS is clearly lying
  * (spoofed) tells the GNSS chip to drop its aiding data so it re-acquires from scratch.
  *
- * Sends no notifications. Android requires a foreground service to have one, but the app
- * does not hold POST_NOTIFICATIONS, so on Android 13+ it is never shown in the shade
- * (only in the quick-settings "Active apps" list).
+ * Runs as a foreground service with a permanent status notification so the OS keeps it alive.
+ * On Android 14+ users can swipe the notification away; it is re-posted immediately
+ * (the service itself keeps running either way).
  */
 public class GuardService extends Service implements LocationListener {
 
@@ -38,6 +39,8 @@ public class GuardService extends Service implements LocationListener {
     static final String ACTION_RESET_NOW = "dev.local.gpsguard.RESET_NOW";
     /** Sent by MainActivity when the periodic-reset setting changes. */
     static final String ACTION_SETTINGS = "dev.local.gpsguard.SETTINGS";
+    /** Fired when the user swipes the notification away: put it back. */
+    static final String ACTION_REPOST = "dev.local.gpsguard.REPOST";
 
     // --- Tuning ---
     /** GPS and network positions may disagree by at least this much before we call it spoofing. */
@@ -58,7 +61,7 @@ public class GuardService extends Service implements LocationListener {
     static final int PERIODIC_DEFAULT_S = 60;
     static final int PERIODIC_MIN_S = 10;
 
-    static final String CH_SERVICE = "service";
+    static final String CH_SERVICE = "guard";
     static final int ID_SERVICE = 1;
 
     // Read by MainActivity (same process).
@@ -67,6 +70,7 @@ public class GuardService extends Service implements LocationListener {
     static volatile String statusText = "Не запущено";
 
     private LocationManager lm;
+    private NotificationManager nm;
     private Location lastNet;
     private Location lastGps;
     private String pendingJump;
@@ -96,26 +100,24 @@ public class GuardService extends Service implements LocationListener {
     public void onCreate() {
         super.onCreate();
         lm = getSystemService(LocationManager.class);
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.deleteNotificationChannel("status"); // channels from earlier builds
-        nm.deleteNotificationChannel("alert");
-        nm.createNotificationChannel(new NotificationChannel(
-                CH_SERVICE, "Фонова робота", NotificationManager.IMPORTANCE_MIN));
+        nm = getSystemService(NotificationManager.class);
+        for (String old : new String[]{"status", "alert", "service"}) {
+            nm.deleteNotificationChannel(old); // channels from earlier builds
+        }
+        NotificationChannel ch = new NotificationChannel(
+                CH_SERVICE, "Стан захисту", NotificationManager.IMPORTANCE_LOW);
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (!running) {
-            Notification n = new Notification.Builder(this, CH_SERVICE)
-                    .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-                    .setContentTitle("GPS Guard")
-                    .setOngoing(true)
-                    .build();
-            startForeground(ID_SERVICE, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            statusText = "Стежу за GPS";
+            startForeground(ID_SERVICE, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
             try {
                 lm.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 0L, 0f, this, Looper.getMainLooper());
                 running = true;
-                statusText = "Стежу за GPS";
                 log(this, "Захист запущено");
             } catch (SecurityException e) {
                 log(this, "Немає дозволу на місцезнаходження: " + e.getMessage());
@@ -125,6 +127,7 @@ public class GuardService extends Service implements LocationListener {
         }
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_SIMULATE.equals(action)) simulateSpoof();
+        else if (ACTION_REPOST.equals(action)) nm.notify(ID_SERVICE, buildNotification());
         else if (ACTION_SETTINGS.equals(action)) {
             handler.removeCallbacks(periodic);
             if (spoofed && periodicOn(this)) handler.postDelayed(periodic, periodicMs(this));
@@ -231,7 +234,7 @@ public class GuardService extends Service implements LocationListener {
         } else if (spoofed) {
             spoofed = false;
             handler.removeCallbacks(periodic);
-            statusText = "Стежу за GPS — знову все гаразд";
+            setStatus("Стежу за GPS — знову все гаразд");
             log(this, "GPS знову збігається з позицією за мережею");
         }
     }
@@ -257,8 +260,8 @@ public class GuardService extends Service implements LocationListener {
     }
 
     private void updateSpoofStatus() {
-        statusText = "⚠ GPS ненадійний: " + lastReason + "\nСкидань GPS: " + resetsThisEpisode
-                + (periodicOn(this) ? " (кожні " + periodicMs(this) / 1000 + " с)" : "");
+        setStatus("⚠ GPS ненадійний: " + lastReason + "\nСкидань GPS: " + resetsThisEpisode
+                + (periodicOn(this) ? " (кожні " + periodicMs(this) / 1000 + " с)" : ""));
     }
 
     static boolean periodicOn(Context c) {
@@ -288,7 +291,7 @@ public class GuardService extends Service implements LocationListener {
             if (!spoofed) return;
             spoofed = false;
             handler.removeCallbacks(periodic);
-            statusText = "Стежу за GPS (тест завершено)";
+            setStatus("Стежу за GPS (тест завершено)");
             log(this, "Тест завершено");
         }, 5000);
     }
@@ -305,6 +308,33 @@ public class GuardService extends Service implements LocationListener {
                 log(this, "Команда " + c + " не виконалась: " + e.getMessage());
             }
         }
+    }
+
+    // --- Notification ---
+
+    private void setStatus(String s) {
+        statusText = s;
+        if (running) nm.notify(ID_SERVICE, buildNotification());
+    }
+
+    private Notification buildNotification() {
+        int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
+        PendingIntent repost = PendingIntent.getService(this, 1,
+                new Intent(this, GuardService.class).setAction(ACTION_REPOST), flags);
+        return new Notification.Builder(this, CH_SERVICE)
+                .setSmallIcon(spoofed ? android.R.drawable.stat_sys_warning : android.R.drawable.ic_menu_mylocation)
+                .setContentTitle(spoofed ? "⚠ GPS ненадійний" : "GPS Guard — захист увімкнено")
+                .setContentText(statusText)
+                .setStyle(new Notification.BigTextStyle().bigText(statusText))
+                .setContentIntent(open)
+                .setDeleteIntent(repost)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                .build();
     }
 
     // --- Storage ---
