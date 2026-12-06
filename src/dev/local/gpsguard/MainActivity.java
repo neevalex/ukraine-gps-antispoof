@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -31,6 +32,10 @@ import android.widget.TextView;
 public class MainActivity extends Activity {
 
     private TextView status;
+    private ImageView header;
+    private Bitmap imgOk;
+    private Bitmap imgSpoofed;
+    private Boolean headerShowsSpoofed;   // null until first drawn
     private TextView logView;
     private Button toggle;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -47,21 +52,18 @@ public class MainActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(pad, pad, pad, pad);
 
-        // Header meme
-        try (java.io.InputStream in = getAssets().open("header.jpg")) {
-            ImageView header = new ImageView(this);
-            header.setImageBitmap(BitmapFactory.decodeStream(in));
-            header.setAdjustViewBounds(true);
-            header.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            header.setContentDescription("Бачу перешкоди — не бачу цілі");
-            header.setPadding(0, 0, 0, pad / 2);
-            // 75% of the screen width, centered
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    getResources().getDisplayMetrics().widthPixels * 3 / 4, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
-            col.addView(header, lp);
-        } catch (java.io.IOException ignored) {
-        }
+        // Header meme: one picture while GPS is fine, another while it is being spoofed.
+        imgOk = loadAsset("gps_ok.jpg");
+        imgSpoofed = loadAsset("gps_spoofed.jpg");
+        header = new ImageView(this);
+        header.setAdjustViewBounds(true);
+        header.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        header.setPadding(0, 0, 0, pad / 2);
+        // 75% of the screen width, centered
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                getResources().getDisplayMetrics().widthPixels * 3 / 4, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        col.addView(header, lp);
 
         status = text(col, "", 16, Color.WHITE);
         status.setPadding(0, pad / 2, 0, pad);
@@ -282,7 +284,24 @@ public class MainActivity extends Activity {
                 Uri.fromParts("package", getPackageName(), null)));
     }
 
+    private Bitmap loadAsset(String name) {
+        try (java.io.InputStream in = getAssets().open(name)) {
+            return BitmapFactory.decodeStream(in);
+        } catch (java.io.IOException e) {
+            return null;
+        }
+    }
+
     private void refresh() {
+        boolean spoofedNow = GuardService.spoofed;
+        if (headerShowsSpoofed == null || headerShowsSpoofed != spoofedNow) {
+            headerShowsSpoofed = spoofedNow;
+            header.setImageBitmap(spoofedNow ? imgSpoofed : imgOk);
+            header.setContentDescription(spoofedNow
+                    ? "Бачу перешкоди — не бачу цілі" : "Все добре. GPS працює.");
+        }
+        // "All good" is only a claim the app can make while the guard is actually watching.
+        header.setAlpha(GuardService.running ? 1f : 0.35f);
         String missing = missingPermission();
         status.setText((GuardService.running ? "● " : "○ ") + GuardService.statusText
                 + (missing != null ? "\n⚠ " + missing : ""));
