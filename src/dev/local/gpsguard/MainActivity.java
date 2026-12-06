@@ -3,6 +3,7 @@ package dev.local.gpsguard;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -62,23 +63,16 @@ public class MainActivity extends Activity {
         } catch (java.io.IOException ignored) {
         }
 
-        TextView title = text(col, "GPS Guard", 24, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-
-        TextView about = text(col, "Порівнює GPS-координати з позицією за Wi-Fi/мобільною мережею. "
-                + "Коли GPS явно підмінено (спуфінг), скидає GPS-чип, щоб він швидко відновився "
-                + "після виходу із зони. Використовує лише координати, які вже запитують інші "
-                + "застосунки, — без додаткової витрати батареї.", 14, 0xFFAAAAAA);
-        about.setPadding(0, pad / 2, 0, pad);
-
         status = text(col, "", 16, Color.WHITE);
-        status.setPadding(0, 0, 0, pad);
+        status.setPadding(0, pad / 2, 0, pad);
+        // When a permission is missing the status line says so; tapping it fixes it.
+        status.setOnClickListener(v -> { if (missingPermission() != null) ensurePermissions(true); });
 
         toggle = button(col, "", v -> {
             boolean on = !GuardService.running;
             GuardService.prefs(this).edit().putBoolean("enabled", on).apply();
             if (on) {
-                if (!ensurePermissions()) return;
+                if (!ensurePermissions(true)) return;
                 startForegroundService(new Intent(this, GuardService.class));
             } else {
                 stopService(new Intent(this, GuardService.class));
@@ -86,7 +80,6 @@ public class MainActivity extends Activity {
             h.postDelayed(this::refresh, 300);
         });
         button(col, "Скинути GPS зараз", v -> serviceAction(GuardService.ACTION_RESET_NOW));
-        button(col, "Дозволи…", v -> ensurePermissions());
 
         // --- Periodic reset while spoofed ---
         Switch periodic = new Switch(this);
@@ -142,13 +135,19 @@ public class MainActivity extends Activity {
             if (!has) seconds.setText(String.valueOf(GuardService.periodicMs(this) / 1000)); // show clamped value
         });
 
-        TextView logTitle = text(col, "Журнал подій", 14, Color.WHITE);
+        TextView logTitle = text(col, "▸ Журнал подій", 14, Color.WHITE);
         logTitle.setTypeface(Typeface.DEFAULT_BOLD);
         logTitle.setPadding(0, pad, 0, pad / 2);
 
         logView = text(col, "", 12, 0xFFBBBBBB);
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextIsSelectable(true);
+        logView.setVisibility(View.GONE);   // collapsed by default
+        logTitle.setOnClickListener(v -> {
+            boolean show = logView.getVisibility() != View.VISIBLE;
+            logView.setVisibility(show ? View.VISIBLE : View.GONE);
+            logTitle.setText((show ? "▾" : "▸") + " Журнал подій");
+        });
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.BLACK);
@@ -165,7 +164,44 @@ public class MainActivity extends Activity {
         // Test hook for adb: am start -n dev.local.gpsguard/.MainActivity --ez simulate true
         if (getIntent().getBooleanExtra("simulate", false)) {
             serviceAction(GuardService.ACTION_SIMULATE);
+        } else if (b == null) {
+            checkOnLaunch();
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getBooleanExtra("simulate", false)) serviceAction(GuardService.ACTION_SIMULATE);
+    }
+
+    /** On launch: ask for whatever access is missing; if all is fine, resume the guard if it was on. */
+    private void checkOnLaunch() {
+        if (ensurePermissions(false)
+                && GuardService.prefs(this).getBoolean("enabled", false) && !GuardService.running) {
+            startForegroundService(new Intent(this, GuardService.class));
+            h.postDelayed(this::refresh, 300);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        // Location granted -> continue straight to the next missing piece (background access).
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            ensurePermissions(false);
+        }
+        refresh();
+    }
+
+    /** Human-readable description of the first missing permission, or null when all is granted. */
+    private String missingPermission() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return "Немає доступу до місцезнаходження — торкніться тут, щоб надати";
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return "Потрібен доступ до місцезнаходження «Дозволити завжди» — торкніться тут";
+        }
+        return null;
     }
 
     private TextView text(LinearLayout parent, String s, float sp, int color) {
@@ -193,29 +229,41 @@ public class MainActivity extends Activity {
     }
 
     private void serviceAction(String action) {
-        if (!ensurePermissions()) return;
+        if (!ensurePermissions(true)) return;
         GuardService.prefs(this).edit().putBoolean("enabled", true).apply();
         startForegroundService(new Intent(this, GuardService.class).setAction(action));
         h.postDelayed(this::refresh, 500);
     }
 
-    /** Returns true when everything needed is already granted; otherwise asks for the next missing piece. */
-    private boolean ensurePermissions() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                        && !GuardService.prefs(this).getBoolean("asked_notif", false)) {
-            GuardService.prefs(this).edit().putBoolean("asked_notif", true).apply();
-            requestPermissions(new String[]{
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
-                    Manifest.permission.POST_NOTIFICATIONS}, 1);
-            return false;
+    /**
+     * Returns true when everything needed is already granted; otherwise asks for the next missing
+     * piece. Automatic (launch) checks open the system settings page only once, so a user who
+     * declined isn't sent there on every launch; taps ({@code userInitiated}) always do.
+     */
+    private boolean ensurePermissions(boolean userInitiated) {
+        SharedPreferences p = GuardService.prefs(this);
+        boolean fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        boolean notif = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+        if (!fine || (!notif && !p.getBoolean("asked_notif", false))) {
+            boolean askedBefore = p.getBoolean("asked_fine", false);
+            p.edit().putBoolean("asked_notif", true).putBoolean("asked_fine", true).apply();
+            if (!fine && askedBefore && userInitiated
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                openAppSettings();   // denied for good: the system dialog no longer appears
+            } else {
+                requestPermissions(new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.POST_NOTIFICATIONS}, 1);
+            }
+            return fine;
         }
         if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             // Android only allows "Allow all the time" from the app's settings page.
-            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", getPackageName(), null)));
-            status.setText("Відкрийте Дозволи → Місцезнаходження → «Дозволити завжди», потім поверніться.");
+            if (userInitiated || !p.getBoolean("asked_bg", false)) {
+                p.edit().putBoolean("asked_bg", true).apply();
+                openAppSettings();
+            }
             return false;
         }
         // Exempt from battery optimization so Android never stops the guard (asked once).
@@ -229,11 +277,16 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    private void openAppSettings() {
+        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", getPackageName(), null)));
+    }
+
     private void refresh() {
-        String perms = checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                == PackageManager.PERMISSION_GRANTED ? "" : "\n(потрібен доступ до місцезнаходження «Дозволити завжди»)";
-        status.setText((GuardService.running ? "● " : "○ ") + GuardService.statusText + perms);
-        status.setTextColor(GuardService.spoofed ? 0xFFFFB020 : Color.WHITE);
+        String missing = missingPermission();
+        status.setText((GuardService.running ? "● " : "○ ") + GuardService.statusText
+                + (missing != null ? "\n⚠ " + missing : ""));
+        status.setTextColor(GuardService.spoofed || missing != null ? 0xFFFFB020 : Color.WHITE);
         toggle.setText(GuardService.running ? "Зупинити захист" : "Запустити захист");
         logView.setText(GuardService.prefs(this).getString("log", "(порожньо)"));
     }

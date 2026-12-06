@@ -71,6 +71,7 @@ public class GuardService extends Service implements LocationListener {
 
     private LocationManager lm;
     private NotificationManager nm;
+    private boolean notifiedSpoofed;
     private Location lastNet;
     private Location lastGps;
     private String pendingJump;
@@ -312,21 +313,21 @@ public class GuardService extends Service implements LocationListener {
 
     // --- Notification ---
 
+    /** Detailed status is for the app screen; the notification only says spoofing yes/no. */
     private void setStatus(String s) {
         statusText = s;
-        if (running) nm.notify(ID_SERVICE, buildNotification());
+        if (running && spoofed != notifiedSpoofed) nm.notify(ID_SERVICE, buildNotification());
     }
 
     private Notification buildNotification() {
+        notifiedSpoofed = spoofed;
         int flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), flags);
         PendingIntent repost = PendingIntent.getService(this, 1,
                 new Intent(this, GuardService.class).setAction(ACTION_REPOST), flags);
         return new Notification.Builder(this, CH_SERVICE)
                 .setSmallIcon(spoofed ? android.R.drawable.stat_sys_warning : android.R.drawable.ic_menu_mylocation)
-                .setContentTitle(spoofed ? "⚠ GPS ненадійний" : "GPS Guard — захист увімкнено")
-                .setContentText(statusText)
-                .setStyle(new Notification.BigTextStyle().bigText(statusText))
+                .setContentTitle(spoofed ? "⚠ Спуфінг GPS активний" : "Спуфінгу GPS немає")
                 .setContentIntent(open)
                 .setDeleteIntent(repost)
                 .setOngoing(true)
